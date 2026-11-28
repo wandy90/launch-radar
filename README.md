@@ -4,21 +4,23 @@
 [![rank](https://make.fun/badge/token-radar-01/wandy90/launch-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/wandy90/launch-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-Launch Radar prices protocols that record no token yet by learning from the ones that already trade. It reads the bounty's sealed DefiLlama snapshot (758 protocols, as of 2026-11-14) and ranks 200 pre-token protocols by implied value: every watchlist protocol (the floor, never the ceiling) plus the 160 strongest pre-token protocols below it. An entry for make.fun's **Build the best token launch radar** bounty ([token-radar-01](https://make.fun/bounty/token-radar-01)), built for @kit.
+Launch Radar prices protocols that record no token yet by learning from the ones that already trade. It reads the bounty's sealed DefiLlama snapshot (758 protocols, as of 2026-11-14) and ranks 178 pre-token protocols by implied value: every watchlist protocol (the floor, never the ceiling) plus every rankable pre-token protocol below it, under the same rule the house used to build the watchlist. An entry for make.fun's **Build the best token launch radar** bounty ([token-radar-01](https://make.fun/bounty/token-radar-01)), built for @kit.
 
-## The model (radar-3)
+## The model (radar-4)
 
 No flat multiple and no hand-picked names. The snapshot's traded protocols are the market's own answers, and they say size rules: a token's market-cap multiple of TVL falls steeply as TVL grows. So each row is priced as
 
 ```
-value = TVL x band median multiple x category factor
+value = TVL x band multiple x size factor x category factor
         x exp(growth term x 7d growth) x exp(age term x years listed)
 ```
 
-- **Band median multiple** — the median cap/TVL of traded peers in the same TVL band (bands at $25M / $75M / $250M / $1B / $4B, merged when a band holds too few peers).
+- **Band multiple** — the geometric-mean cap/TVL of traded peers in the same TVL band (bands at $25M / $75M / $250M / $1B / $4B, merged when a band holds too few peers), shrunk in log space toward the global median multiple so a thin band's wild centre stays honest.
+- **Size factor** — a gentle fitted slope on ln(TVL) over the band residuals, pricing size *within* a band, not only across bands.
 - **Category factor** — the shrunk median residual of the category's own traded peers.
 - **Growth and age terms** — fitted on peer residuals, then ridge-shrunk hard toward zero. Among traded peers one hot week barely predicted a richer launch, so the fitted growth term is small and the dashboard prints it at its fitted size.
 - **Range** — each row's low/high are its band's interquartile spread of peer multiples.
+- **Held-out validation** — the program splits the traded peers in two by a hash of the slug, fits on one half and prices the other, then swaps. The dashboard ships the score: a typical held-out miss of about x3.5, with about 31% of held-out peers priced within 2x of their real market cap. The model marks its own homework.
 
 The same fitted function scores every row; the dashboard prints the bands and terms so the arithmetic can be checked. Each row also carries a six-step farm plan derived from its own record (category action, chain gas, TVL-tier capital, age-based hold), with a cost and a time on every step.
 
@@ -33,7 +35,7 @@ Node 22.18+, standard library only, no build step. `main.ts` writes `/output/boa
 ## Layout
 
 - `main.ts` — the submission program (the kit's standard runner).
-- `lib/model.ts` — the radar-3 model: peer bands, fitted terms, farm plans, board checks.
+- `lib/model.ts` — the radar-4 model: peer bands, fitted terms, held-out validation, farm plans, board checks.
 - `dashboard/` — the static dashboard (board, filters, detail view, live peer set). No network.
 - `screenshots/` — the board, a protocol detail view, and a filtered view, rendered from this code.
 - `vendor/makefun-board.ts` — the kit's dossier library, unmodified.

@@ -122,7 +122,7 @@
         el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Traded peers fitted' }), el('b', { text: String(DATA.fit.peers) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Median peer cap / TVL' }), el('b', { text: DATA.fit.median_multiple.toFixed(2) + 'x' }))
+        el('div', { class: 'fact' }, el('span', { text: 'Held-out peers within 2x' }), el('b', { text: DATA.fit.validation.within_2x_pct.toFixed(1) + '%' }))
       )
     );
   }
@@ -252,18 +252,32 @@
     var f = DATA.fit;
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is priced' }),
-      el('p', { class: 'sub', text: 'No flat multiple and no hand-picked names. The base price is a banded median: TVL times the median market-cap multiple of the ' + f.peers + ' traded peers in the same TVL band, because in this snapshot size rules - small protocols\' tokens trade at far richer multiples of TVL than large ones. A category factor (the shrunk median residual of the category\'s own traded peers) adjusts the base, and growth and age terms fitted on the peers\' residuals, ridge-shrunk toward zero, move it only a little: among traded peers one hot week barely predicted a richer launch, and the model says so rather than pretending otherwise.' }),
-      el('div', { class: 'formula', text: 'value = TVL x band median multiple x category factor x exp(' + f.growth_slope.toFixed(3) + ' x growth) x exp(' + f.age_slope.toFixed(3) + ' x years listed)' }),
-      el('div', { class: 'coefs' },
+      el('p', { class: 'sub', text: 'No flat multiple and no hand-picked names. The base price is a banded peer multiple: TVL times the pricing multiple of the ' + f.peers + ' traded peers in the same TVL band (each band\'s geometric mean, shrunk toward the global median so thin bands stay honest), because in this snapshot size rules - small protocols\' tokens trade at far richer multiples of TVL than large ones. A size slope then prices size within the band, a category factor (the shrunk median residual of the category\'s own traded peers) adjusts the base, and growth and age terms fitted on the peers\' residuals, ridge-shrunk toward zero, move it only a little: among traded peers one hot week barely predicted a richer launch, and the model says so rather than pretending otherwise.' }),
+      el('div', { class: 'formula', text: 'value = TVL x band multiple x size factor x category factor x exp(' + f.growth_slope.toFixed(3) + ' x growth) x exp(' + f.age_slope.toFixed(3) + ' x years listed)' }),
+      el('div', { class: 'bandchart' },
         f.bands.map(function (b) {
-          return el('div', { class: 'coef' }, el('span', { text: 'TVL ' + bandLabel(b) + ' - ' + b.peers + ' peers' }), el('b', { class: 'num', text: b.median_multiple.toFixed(3) + 'x' }), el('span', { text: 'middle half ' + b.p25_multiple.toFixed(3) + 'x - ' + b.p75_multiple.toFixed(3) + 'x' }));
-        })
+          var lo = Math.log(0.01), hi = Math.log(2);
+          var pct = function (v) { return Math.max(0, Math.min(100, ((Math.log(Math.max(0.001, v)) - lo) / (hi - lo)) * 100)); };
+          return el('div', { class: 'bandrow' },
+            el('span', { class: 'bandlab', text: 'TVL ' + bandLabel(b) }),
+            el('div', { class: 'bandtrack' },
+              el('i', { class: 'bandiqr', style: 'left:' + pct(b.p25_multiple) + '%;width:' + Math.max(2, pct(b.p75_multiple) - pct(b.p25_multiple)) + '%' }),
+              el('i', { class: 'bandmed', style: 'left:' + pct(b.median_multiple) + '%' })
+            ),
+            el('span', { class: 'bandval num', text: b.median_multiple.toFixed(3) + 'x - ' + b.peers + ' peers' })
+          );
+        }),
+        el('p', { class: 'sub', text: 'Each band: the pricing multiple (tick) inside the middle half of its traded peers\' multiples (bar), on a log scale from 0.01x to 2x.' })
       ),
       el('div', { class: 'coefs' },
+        el('div', { class: 'coef' }, el('span', { text: 'Size slope (fitted)' }), el('b', { class: 'num', text: f.size_slope.toFixed(3) })),
         el('div', { class: 'coef' }, el('span', { text: 'Growth term (fitted, shrunk)' }), el('b', { class: 'num', text: f.growth_slope.toFixed(3) })),
         el('div', { class: 'coef' }, el('span', { text: 'Age term / year (fitted, shrunk)' }), el('b', { class: 'num', text: f.age_slope.toFixed(3) })),
-        el('div', { class: 'coef' }, el('span', { text: 'Median peer cap / TVL' }), el('b', { class: 'num', text: f.median_multiple.toFixed(3) + 'x' }))
+        el('div', { class: 'coef' }, el('span', { text: 'Median peer cap / TVL' }), el('b', { class: 'num', text: f.median_multiple.toFixed(3) + 'x' })),
+        el('div', { class: 'coef' }, el('span', { text: 'Held-out median error' }), el('b', { class: 'num', text: 'x' + Math.exp(f.validation.median_abs_log_error).toFixed(1) })),
+        el('div', { class: 'coef' }, el('span', { text: 'Held-out within 2x / 3x' }), el('b', { class: 'num', text: f.validation.within_2x_pct.toFixed(1) + '% / ' + f.validation.within_3x_pct.toFixed(1) + '%' }))
       ),
+      el('p', { class: 'sub', text: 'Tested, not just fitted: the program splits the traded peers in two by a hash of the slug, fits on one half and prices the other, then swaps. On peers the model never fitted, the typical miss is x' + Math.exp(f.validation.median_abs_log_error).toFixed(1) + ' and ' + f.validation.within_2x_pct.toFixed(1) + '% land within 2x of the real market cap. That is the honest accuracy of any model on one snapshot, which is why every row carries its band\'s range beside its price.' }),
       el('p', { class: 'sub', text: 'Growth is the seven-day TVL change clamped to ' + DATA.model.growth_floor + '%..+' + DATA.model.growth_cap + '%; age is capped at five years; an unlisted age uses the traded peers\' median age. The range on each row is its band\'s interquartile spread: where the middle half of comparable traded peers actually sit. Treat the rank as a claim with error bars, never as a price. The same fitted function scores every row.' })
     );
   }
@@ -289,14 +303,15 @@
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Implied value, built up' }),
       el('div', { class: 'equation' },
-        el('div', null, el('span', { text: 'Peer-priced base (TVL term)' }), el('b', { class: 'num', text: fmtUsd(b.peer_base_usd) })),
+        el('div', null, el('span', { text: 'Peer-priced base (TVL band)' }), el('b', { class: 'num', text: fmtUsd(b.peer_base_usd) })),
+        el('div', null, el('span', { text: 'Size slope factor' }), el('b', { class: 'num', text: fmtX(b.size_slope_factor) })),
         el('div', null, el('span', { text: 'Category factor' }), el('b', { class: 'num', text: fmtX(b.category_factor) })),
         el('div', null, el('span', { text: 'Growth factor (7d ' + fmtPct(row.change_7d) + ')' }), el('b', { class: 'num', text: fmtX(b.growth_factor) })),
         el('div', null, el('span', { text: 'Age factor (' + fmtAge(row.age_days) + ' tokenless)' }), el('b', { class: 'num', text: fmtX(b.age_factor) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) })),
         el('div', null, el('span', { text: 'Band interquartile range' }), el('b', { class: 'num', text: fmtUsd(row.range_low_usd) + ' - ' + fmtUsd(row.range_high_usd) }))
       ),
-      el('p', { class: 'sub', text: 'TVL ' + fmtUsd(row.tvl_usd) + ' is priced by its TVL band; the four factors multiply out to the board\'s number, the same one board.json carries. An estimate fitted on traded peers, not a price and not a promise of a token.' })
+      el('p', { class: 'sub', text: 'TVL ' + fmtUsd(row.tvl_usd) + ' is priced by its TVL band; the five factors multiply out to the board\'s number, the same one board.json carries. An estimate fitted on traded peers, not a price and not a promise of a token.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),

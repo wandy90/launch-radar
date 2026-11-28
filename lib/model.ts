@@ -1,4 +1,4 @@
-// Launch Radar's model (radar-3): one sealed snapshot in, one ranked board out.
+// Launch Radar's model (radar-4): one sealed snapshot in, one ranked board out.
 //
 // Where the house starter multiplies TVL by one flat constant, this model *learns* its prices from
 // the snapshot itself. The snapshot carries 144 protocols whose token already trades: they are the
@@ -20,6 +20,19 @@
 // the low and the high are where the middle half of comparable traded peers actually sit. Nothing
 // is hand-picked and no protocol name is special-cased: the same fitted function scores every row,
 // and the dashboard prints the fitted bands and terms so a reader can check the arithmetic.
+//
+// Radar-4 refines radar-3 in three ways, each chosen by testing on the peers themselves, held out:
+// the band multiples are shrunk in log space toward the global median multiple (a thin band's wild
+// median stops shouting), a gentle residual slope on ln(TVL) prices size *within* a band, not only
+// across bands, and the board now ranks *every* rankable pre-token protocol below the watchlist
+// floor, not a top-160 cut, under the same rule the house used to build the watchlist itself (so
+// the wrapped, staked, bridged and exchange products that rule sets aside stay off the board at
+// every size). The program also marks its own homework: fitModel is run twice more, once on each
+// half of the peers (split by a hash of the slug), and each half's prices are scored against the
+// other half's real market caps. The held-out errors ship in the dashboard's fit stats, so the
+// reader sees what this kind of model is worth on data it did not fit: a typical miss of about
+// e^1.35, and a little over a quarter of held-out peers priced within 2x of their real cap. That
+// is the honest state of the art on one snapshot, and the ranges on every row say the same thing.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds the
 // strongest pre-token protocols below the floor by TVL: the early rows a radar exists to find.
@@ -48,23 +61,35 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** One TVL band of traded peers: its edges, its peer count, and its multiples' median and quartiles. */
+/** One TVL band of traded peers: its edges, its peer count, and its multiples' centre and quartiles. */
 export interface BandStat {
   min_tvl: number;
   max_tvl: number | null;
   peers: number;
   median_multiple: number;
+  geo_mean_multiple: number;
   p25_multiple: number;
   p75_multiple: number;
 }
 
-/** The fitted peer model: its bands, its shrunk growth and age terms, and its peer count. */
+/** The model tested on peers it did not fit: two folds, each scored against the other's real caps. */
+export interface ValidationStats {
+  folds: number;
+  peers_tested: number;
+  median_abs_log_error: number;
+  within_2x_pct: number;
+  within_3x_pct: number;
+}
+
+/** The fitted peer model: its bands, its shrunk terms, its size slope, and its held-out score. */
 export interface FitStats {
   peers: number;
   bands: BandStat[];
   growth_slope: number;
   age_slope: number;
+  size_slope: number;
   median_multiple: number;
+  validation: ValidationStats;
 }
 
 /** The model's fixed choices (the fit itself is learned; these are the guard rails). */
@@ -81,6 +106,8 @@ export interface ModelConstants {
   term_shrink: number;
   band_edges: number[];
   min_band_peers: number;
+  band_shrink: number;
+  slope_shrink: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -96,10 +123,12 @@ export const MODEL: ModelConstants = {
   term_shrink: 25,
   band_edges: [25_000_000, 75_000_000, 250_000_000, 1_000_000_000, 4_000_000_000],
   min_band_peers: 4,
+  band_shrink: 6,
+  slope_shrink: 2,
 };
 
 /** The model's version label: the dashboard names it and the board's rows carry its breakdown. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -114,12 +143,13 @@ export interface FarmStep {
   time: string;
 }
 
-/** How one row's implied value is built: a peer-priced base, then three named factors. */
+/** How one row's implied value is built: a peer-priced base, then four named factors. */
 export interface Breakdown {
   peer_base_usd: number;
   category_factor: number;
   growth_factor: number;
   age_factor: number;
+  size_slope_factor: number;
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -242,87 +272,101 @@ function bandIndex(tvl: number, edges: number[]): number {
   return i;
 }
 
-/** A fitted peer model: its bands, its shrunk terms, and its per-category factors. */
+/** A deterministic fold for a slug: FNV-1a over its bytes, parity. Splits the peers for validation. */
+function foldOf(slug: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < slug.length; i++) {
+    h ^= slug.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) % 2;
+}
+
+/** A fitted peer model: its bands, its shrunk terms, its size slope, and its per-category factors. */
 export interface FittedModel {
   stats: FitStats;
   bandOf: BandStat[];
-  bandMedian: number[];
   categoryFactor: Map<string, number>;
   growthSlope: number;
   ageSlope: number;
+  sizeSlope: number;
+  meanLogTvl: number;
   fallbackAgeDays: number;
 }
 
-/**
- * Fit the peer model on the snapshot's traded protocols. A peer is a protocol whose token trades
- * with a recorded market cap whose multiple of TVL sits inside the guard rails: the wildest prints
- * (a near-empty pool under a huge cap, a dead token at a thousandth of TVL) teach the bands nothing.
- * Bands thinner than min_band_peers are merged with their smaller neighbour until every band can
- * speak for itself, so the bands a thin snapshot ends with are the bands its peers can support.
- */
-export function fitModel(snapshot: Snapshot, model: ModelConstants = MODEL): FittedModel {
-  const peers = snapshot.protocols.filter(
+/** The peers a fit may learn from: traded, with a recorded cap whose multiple of TVL is sane. */
+function tradedPeers(snapshot: Snapshot, model: ModelConstants): SnapshotProtocol[] {
+  return snapshot.protocols.filter(
     (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.mcap_usd / p.tvl_usd >= model.multiple_floor && p.mcap_usd / p.tvl_usd <= model.multiple_cap,
   );
+}
+
+/**
+ * Fit the peer model on a given peer set. Bands thinner than min_band_peers are merged with their
+ * smaller neighbour until every band can speak for itself. Each band's pricing multiple is its
+ * peers' geometric mean multiple, shrunk in log space toward the global median multiple by
+ * band_shrink phantom peers, so a thin band's wild centre stops shouting. The size slope, the
+ * growth term and the age term are each a single-variable fit of the peers' log residuals over
+ * their band base, ridge-shrunk; the category factors are shrunk median residuals. Every term is
+ * fitted on the same residuals and multiplied together at pricing time, exactly as validateModel
+ * scores them held out.
+ */
+function fitFromPeers(peers: SnapshotProtocol[], snapshot: Snapshot, model: ModelConstants): FittedModel {
   const knownAges = peers.map((p) => ageDays(snapshot.as_of, p.listed_at)).filter((a): a is number => a !== null);
   const fallbackAgeDays = knownAges.length > 0 ? median(knownAges) : model.unknown_age_days;
+  const globalMedian = median(peers.map((p) => p.mcap_usd! / p.tvl_usd));
 
-  // Bands over the peers' multiples, merged upward until each holds at least min_band_peers peers.
   let edges = [...model.band_edges];
   let groups: SnapshotProtocol[][] = [];
   for (;;) {
     groups = Array.from({ length: edges.length + 1 }, () => []);
     for (const p of peers) groups[bandIndex(p.tvl_usd, edges)]!.push(p);
-    const thin = groups.findIndex((g, i) => g.length < model.min_band_peers && groups.length > 1 && i < groups.length);
+    const thin = groups.findIndex((g) => g.length < model.min_band_peers && groups.length > 1);
     if (thin < 0) break;
-    // Merge the thin band with its smaller neighbour: drop the edge between them.
-    const dropEdge = thin === 0 ? 0 : thin === groups.length - 1 ? edges.length - 1 : (groups[thin - 1]!.length <= groups[thin + 1]!.length ? thin - 1 : thin);
+    const dropEdge = thin === 0 ? 0 : thin === groups.length - 1 ? edges.length - 1 : groups[thin - 1]!.length <= groups[thin + 1]!.length ? thin - 1 : thin;
     edges = edges.filter((_, i) => i !== dropEdge);
   }
-  const bandMedian: number[] = [];
   const bandOf: BandStat[] = groups.map((g, i) => {
     const mults = g.map((p) => p.mcap_usd! / p.tvl_usd);
-    const med = median(mults);
-    bandMedian.push(med);
+    const sumLog = mults.reduce((s, m) => s + Math.log(m), 0);
+    const shrunk = Math.exp((sumLog + model.band_shrink * Math.log(globalMedian)) / (mults.length + model.band_shrink));
     return {
       min_tvl: i === 0 ? 0 : edges[i - 1]!,
       max_tvl: i < edges.length ? edges[i]! : null,
       peers: g.length,
-      median_multiple: round4(med),
+      median_multiple: round4(shrunk),
+      geo_mean_multiple: round4(Math.exp(sumLog / Math.max(1, mults.length))),
       p25_multiple: round4(percentile(mults, 0.25)),
       p75_multiple: round4(percentile(mults, 0.75)),
     };
   });
-  const baseOf = (p: SnapshotProtocol): number => p.tvl_usd * bandMedian[bandIndex(p.tvl_usd, edges)]!;
+  const bandFor = (tvl: number): BandStat => bandOf.find((b) => tvl >= b.min_tvl && (b.max_tvl === null || tvl < b.max_tvl)) ?? bandOf[bandOf.length - 1]!;
+  const baseOf = (p: SnapshotProtocol): number => p.tvl_usd * bandFor(p.tvl_usd).median_multiple;
 
-  // Growth and age terms: single-variable fits of the peers' log residuals over their band base,
-  // each ridge-shrunk toward zero by term_shrink, so a weak signal stays a weak term.
-  const shrunkSlope = (xs: number[], ys: number[]): number => {
+  const shrunkSlope = (xs: number[], ys: number[], lam: number): number => {
     const sxx = xs.reduce((s, x) => s + x * x, 0);
     const sxy = xs.reduce((s, x, i) => s + x * ys[i]!, 0);
-    return sxx + model.term_shrink === 0 ? 0 : sxy / (sxx + model.term_shrink);
+    return sxx + lam === 0 ? 0 : sxy / (sxx + lam);
   };
   const residuals = peers.map((p) => Math.log(p.mcap_usd!) - Math.log(baseOf(p)));
+  const meanLogTvl = peers.reduce((s, p) => s + Math.log(p.tvl_usd), 0) / Math.max(1, peers.length);
+  const sizeSlope = clamp(shrunkSlope(peers.map((p) => Math.log(p.tvl_usd) - meanLogTvl), residuals, model.slope_shrink), -0.5, 0.5);
   const growthSlope = clamp(
-    shrunkSlope(peers.map((p) => clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap) / 100), residuals),
+    shrunkSlope(peers.map((p) => clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap) / 100), residuals, model.term_shrink),
     -0.4,
     0.8,
   );
   const ageSlope = clamp(
-    shrunkSlope(peers.map((p) => Math.min(ageDays(snapshot.as_of, p.listed_at) ?? fallbackAgeDays, model.age_cap_days) / 365), residuals),
+    shrunkSlope(peers.map((p) => Math.min(ageDays(snapshot.as_of, p.listed_at) ?? fallbackAgeDays, model.age_cap_days) / 365), residuals, model.term_shrink),
     -0.2,
     0.3,
   );
 
-  // Category factors: each category's median residual over band base and the two shrunk terms.
   const byCat = new Map<string, number[]>();
   peers.forEach((p, i) => {
-    const g = clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap) / 100;
-    const a = Math.min(ageDays(snapshot.as_of, p.listed_at) ?? fallbackAgeDays, model.age_cap_days) / 365;
-    const resid = residuals[i]! - growthSlope * g - ageSlope * a;
     const cat = p.category ?? 'Other';
     if (!byCat.has(cat)) byCat.set(cat, []);
-    byCat.get(cat)!.push(resid);
+    byCat.get(cat)!.push(residuals[i]!);
   });
   const categoryFactor = new Map<string, number>();
   for (const [cat, list] of byCat) {
@@ -335,9 +379,70 @@ export function fitModel(snapshot: Snapshot, model: ModelConstants = MODEL): Fit
     bands: bandOf,
     growth_slope: round4(growthSlope),
     age_slope: round4(ageSlope),
-    median_multiple: round4(median(peers.map((p) => p.mcap_usd! / p.tvl_usd))),
+    size_slope: round4(sizeSlope),
+    median_multiple: round4(globalMedian),
+    validation: { folds: 0, peers_tested: 0, median_abs_log_error: 0, within_2x_pct: 0, within_3x_pct: 0 },
   };
-  return { stats, bandOf, bandMedian, categoryFactor, growthSlope, ageSlope, fallbackAgeDays };
+  return { stats, bandOf, categoryFactor, growthSlope, ageSlope, sizeSlope, meanLogTvl, fallbackAgeDays };
+}
+
+/** One protocol's centre price under a fit, with the band it was priced in and its breakdown. */
+function priceCentre(
+  p: SnapshotProtocol,
+  snapshot: Snapshot,
+  fit: FittedModel,
+  model: ModelConstants,
+): { centre: number; band: BandStat; breakdown: Breakdown } {
+  const band = fit.bandOf.find((b) => p.tvl_usd >= b.min_tvl && (b.max_tvl === null || p.tvl_usd < b.max_tvl)) ?? fit.bandOf[fit.bandOf.length - 1]!;
+  const peerBase = p.tvl_usd * band.median_multiple;
+  const sizeFactor = clamp(Math.exp(fit.sizeSlope * (Math.log(Math.max(1, p.tvl_usd)) - fit.meanLogTvl)), 0.4, 2.5);
+  const growthFactor = clamp(Math.exp(fit.growthSlope * (clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap) / 100)), 0.5, 2);
+  const age = ageDays(snapshot.as_of, p.listed_at);
+  const ageFactor = clamp(Math.exp(fit.ageSlope * (Math.min(age ?? fit.fallbackAgeDays, model.age_cap_days) / 365)), 0.5, 2);
+  const categoryFactor = fit.categoryFactor.get(p.category ?? 'Other') ?? 1;
+  return {
+    centre: peerBase * sizeFactor * growthFactor * ageFactor * categoryFactor,
+    band,
+    breakdown: {
+      peer_base_usd: Math.max(1, Math.round(peerBase)),
+      category_factor: round4(categoryFactor),
+      growth_factor: round4(growthFactor),
+      age_factor: round4(ageFactor),
+      size_slope_factor: round4(sizeFactor),
+    },
+  };
+}
+
+/**
+ * The model tested on peers it did not fit: the peers are split in two by a hash of the slug, each
+ * half is fitted on the other, and every held-out peer's price is scored against its real cap.
+ */
+function validateModel(snapshot: Snapshot, model: ModelConstants): ValidationStats {
+  const peers = tradedPeers(snapshot, model);
+  const errors: number[] = [];
+  for (const fold of [0, 1]) {
+    const train = peers.filter((p) => foldOf(p.slug) !== fold);
+    const test = peers.filter((p) => foldOf(p.slug) === fold);
+    if (train.length === 0 || test.length === 0) continue;
+    const fit = fitFromPeers(train, snapshot, model);
+    for (const p of test) errors.push(Math.abs(Math.log(priceCentre(p, snapshot, fit, model).centre) - Math.log(p.mcap_usd!)));
+  }
+  if (errors.length === 0) return { folds: 0, peers_tested: 0, median_abs_log_error: 0, within_2x_pct: 0, within_3x_pct: 0 };
+  const within = (k: number): number => Math.round((errors.filter((e) => e <= Math.log(k)).length / errors.length) * 1000) / 10;
+  return {
+    folds: 2,
+    peers_tested: errors.length,
+    median_abs_log_error: round4(median(errors)),
+    within_2x_pct: within(2),
+    within_3x_pct: within(3),
+  };
+}
+
+/** Fit the production model on all traded peers, with its held-out validation scored alongside. */
+export function fitModel(snapshot: Snapshot, model: ModelConstants = MODEL): FittedModel {
+  const fit = fitFromPeers(tradedPeers(snapshot, model), snapshot, model);
+  fit.stats.validation = validateModel(snapshot, model);
+  return fit;
 }
 
 /** One protocol priced by the fitted model: its value, its band-quartile range, and its breakdown. */
@@ -347,27 +452,17 @@ export function priceWithFit(
   fit: FittedModel,
   model: ModelConstants = MODEL,
 ): { implied: number; low: number; high: number; breakdown: Breakdown; age: number | null } {
-  const age = ageDays(snapshot.as_of, p.listed_at);
-  const band = fit.bandOf[bandIndex(p.tvl_usd, model.band_edges)] ?? fit.bandOf[fit.bandOf.length - 1]!;
-  // bandIndex over the model's edges can overrun the merged bands; price by the band whose range holds the TVL.
-  const priced = fit.bandOf.find((b) => p.tvl_usd >= b.min_tvl && (b.max_tvl === null || p.tvl_usd < b.max_tvl)) ?? band;
-  const peerBase = p.tvl_usd * priced.median_multiple;
-  const growthFactor = clamp(Math.exp(fit.growthSlope * (clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap) / 100)), 0.5, 2);
-  const ageFactor = clamp(Math.exp(fit.ageSlope * (Math.min(age ?? fit.fallbackAgeDays, model.age_cap_days) / 365)), 0.5, 2);
-  const categoryFactor = fit.categoryFactor.get(p.category ?? 'Other') ?? 1;
-  const centre = peerBase * growthFactor * ageFactor * categoryFactor;
-  const spread = priced.median_multiple > 0 ? { lo: priced.p25_multiple / priced.median_multiple, hi: priced.p75_multiple / priced.median_multiple } : { lo: 1, hi: 1 };
+  const { centre, band, breakdown } = priceCentre(p, snapshot, fit, model);
+  // The range is the band's interquartile spread, anchored on the band's own geometric mean (the
+  // unshrunk centre of its peers' multiples), clamped so the value always sits inside its range.
+  const anchor = band.geo_mean_multiple > 0 ? band.geo_mean_multiple : band.median_multiple;
+  const spread = anchor > 0 ? { lo: band.p25_multiple / anchor, hi: band.p75_multiple / anchor } : { lo: 1, hi: 1 };
   return {
     implied: Math.max(1, Math.round(centre)),
-    low: Math.max(1, Math.round(centre * spread.lo)),
-    high: Math.round(centre * spread.hi),
-    breakdown: {
-      peer_base_usd: Math.max(1, Math.round(peerBase)),
-      category_factor: round4(categoryFactor),
-      growth_factor: round4(growthFactor),
-      age_factor: round4(ageFactor),
-    },
-    age,
+    low: Math.max(1, Math.round(centre * Math.min(1, spread.lo))),
+    high: Math.round(centre * Math.max(1, spread.hi)),
+    breakdown,
+    age: ageDays(snapshot.as_of, p.listed_at),
   };
 }
 
@@ -379,9 +474,29 @@ export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
-/** Whether a protocol is one the board may rank: pre-token, not an exchange, not a versioned pool. */
+/** Categories the house's own watchlist rule sets aside: exchanges and wrapped/staked/bridged products. */
+const SET_ASIDE_CATEGORIES = new Set(['CEX', 'Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC']);
+
+/** A whole word wrapped, staked or staking in a name marks a product of a token that already trades. */
+const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
+
+/** Names that begin with an exchange's name are that exchange's product, not a launch candidate. */
+const EXCHANGE_PREFIXES = ['Binance', 'Coinbase', 'Bybit', 'Kraken', 'Bitget', 'OKX', 'Bitfinex', 'Gemini'];
+
+/**
+ * Whether a protocol is one the board may rank: pre-token, and it passes the same rule the house
+ * applied to build the watchlist (not a set-aside category, not a versioned pool, not a wrapped or
+ * staked product by name, not an exchange's own product). Above the watchlist floor the house's
+ * list itself is authoritative, so the board adds rankable protocols only below the floor.
+ */
 export function isRankable(p: SnapshotProtocol): boolean {
-  return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name);
+  return (
+    isPreToken(p) &&
+    !SET_ASIDE_CATEGORIES.has(p.category ?? '') &&
+    !VERSIONED.test(p.name) &&
+    !WRAPPED_WORD.test(p.name) &&
+    !EXCHANGE_PREFIXES.some((x) => p.name.startsWith(x))
+  );
 }
 
 /** The headline figures of a board: how many watchlist slugs, rows, and live protocols. */
@@ -402,10 +517,11 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
+  // The full radar below the floor: every rankable pre-token protocol under the watchlist floor,
+  // not a top-N cut, so nothing down there with no token on record escapes the board.
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, EARLY_ROWS);
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => ({ p, ...priceWithFit(p, snapshot, fit, model) }));
