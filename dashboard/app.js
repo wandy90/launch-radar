@@ -178,8 +178,9 @@
     var tbody = el('tbody');
     list.forEach(function (r) {
       var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
+      var ins = DATA.insights[r.slug];
       var nameCell = el('td', null, el('div', { class: 'name' },
-        el('b', null, r.name, r.watchlist ? el('span', { class: 'badge', text: 'WATCHLIST' }) : null),
+        el('b', null, r.name, r.watchlist ? el('span', { class: 'badge', text: 'WATCHLIST' }) : null, ins ? el('span', { class: 'sig sig-' + ins.signal.toLowerCase(), text: ins.signal.toUpperCase() }) : null),
         el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
       ));
       var tr = el('tr', {
@@ -195,7 +196,7 @@
         el('td', { class: 'num', text: fmtAge(r.age_days) }),
         el('td', null, el('div', { class: 'implied' },
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
-          el('span', null, el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) }), el('span', { class: 'range num', text: fmtUsd(r.range_low_usd) + ' - ' + fmtUsd(r.range_high_usd) }))
+          el('span', null, ins ? el('span', { class: 'conf conf-' + ins.confidence.toLowerCase(), title: 'Confidence ' + ins.confidence + ': ' + ins.confidence_reason, text: ins.confidence }) : null, el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) }), el('span', { class: 'range num', text: fmtUsd(r.range_low_usd) + ' - ' + fmtUsd(r.range_high_usd) }))
         )),
         el('td', null, el('span', { class: 'status', text: 'no token on record' }))
       );
@@ -241,6 +242,41 @@
           tbody
         )
       )
+    );
+  }
+
+  function movers() {
+    var rs = DATA.rows;
+    var mom = rs.filter(function (r) { return r.change_7d !== null && r.tvl_usd >= 10000000; }).sort(function (a, b) { return b.change_7d - a.change_7d; })[0];
+    var newr = rs.filter(function (r) { return r.age_days !== null && r.tvl_usd >= 25000000; }).sort(function (a, b) { return a.age_days - b.age_days; })[0];
+    var heavy = rs.filter(function (r) { return r.watchlist; }).sort(function (a, b) { return b.tvl_usd - a.tvl_usd; })[0];
+    function card(label, r, fact) {
+      if (!r) return null;
+      return el('button', { class: 'mover', type: 'button', onclick: function () { openDetail(r.slug); } },
+        el('span', { text: label }), el('b', { text: r.name }), el('span', { class: 'sub', text: fact }));
+    }
+    return el('div', { class: 'movers' },
+      card('Strongest 7d momentum', mom, mom ? fmtPct(mom.change_7d) + ' TVL in 7 days - implied ' + fmtUsd(mom.implied_value_usd) : ''),
+      card('Newest serious listing', newr, newr ? 'listed ' + fmtAge(newr.age_days) + ' ago - TVL ' + fmtUsd(newr.tvl_usd) : ''),
+      card('Largest watchlist TVL', heavy, heavy ? fmtUsd(heavy.tvl_usd) + ' locked - implied ' + fmtUsd(heavy.implied_value_usd) : '')
+    );
+  }
+
+  function categoryPanel() {
+    var sums = {};
+    DATA.rows.forEach(function (r) { var c = r.category || 'Other'; sums[c] = (sums[c] || 0) + r.implied_value_usd; });
+    var cats = Object.keys(sums).map(function (c) { return [c, sums[c]]; }).sort(function (a, b) { return b[1] - a[1]; }).slice(0, 6);
+    var max = cats.length ? cats[0][1] : 1;
+    return el('section', { class: 'panel model' },
+      el('h2', { text: 'Where the implied value sits' }),
+      el('p', { class: 'sub', text: 'The board\'s implied value summed by category. One category dominating the map is itself a signal: the radar\'s biggest launch candidates cluster where the capital already is.' }),
+      el('div', { class: 'bandchart' }, cats.map(function (cv) {
+        return el('div', { class: 'bandrow' },
+          el('span', { class: 'bandlab', text: cv[0] }),
+          el('div', { class: 'bandtrack' }, el('i', { class: 'bandiqr', style: 'left:0%;width:' + Math.max(2, Math.round((cv[1] / max) * 100)) + '%' })),
+          el('span', { class: 'bandval num', text: fmtUsd(cv[1]) })
+        );
+      }))
     );
   }
 
@@ -313,8 +349,22 @@
       ),
       el('p', { class: 'sub', text: 'TVL ' + fmtUsd(row.tvl_usd) + ' is priced by its TVL band; the five factors multiply out to the board\'s number, the same one board.json carries. An estimate fitted on traded peers, not a price and not a promise of a token.' })
     ));
+    var ins = DATA.insights[row.slug];
+    if (ins) {
+      dialog.appendChild(el('section', { class: 'detail-section' },
+        el('h3', { text: 'The read' }),
+        el('p', { class: 'sub', text: ins.thesis }),
+        el('div', { class: 'equation' },
+          el('div', null, el('span', { text: 'Nearest traded comp' }), el('b', { text: ins.comp_name })),
+          el('div', null, el('span', { text: 'Comp multiple / value at it' }), el('b', { class: 'num', text: ins.comp_multiple.toFixed(2) + 'x / ' + fmtUsd(ins.comp_value_usd) })),
+          el('div', null, el('span', { text: 'Confidence ' + ins.confidence }), el('b', { text: ins.confidence_reason })),
+          el('div', null, el('span', { text: 'Signal' }), el('b', { text: ins.signal }))
+        )
+      ));
+    }
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
+      ins ? el('p', { class: 'sub', text: 'Upfront about ' + fmtUsd(ins.farm_upfront_usd) + ' (position plus gas to open), held about ' + ins.farm_duration_days + ' days, about 10 minutes a week to maintain.' }) : null,
       el('ol', { class: 'steps' }, row.farm_steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
@@ -334,9 +384,10 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    if (state.tab === 'pre-token') shell.appendChild(movers());
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
-    if (state.tab === 'pre-token') shell.appendChild(modelPanel());
+    if (state.tab === 'pre-token') { shell.appendChild(modelPanel()); shell.appendChild(categoryPanel()); }
     shell.appendChild(el('footer', { text: 'Implied values are this entry\'s own model, fitted only on the sealed snapshot\'s figures. A protocol records no token here; that is DefiLlama\'s record, not proof none exists. Nothing on this page is financial advice.' }));
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');

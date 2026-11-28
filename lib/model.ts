@@ -128,7 +128,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the board's rows carry its breakdown. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -220,6 +220,20 @@ export interface RadarData {
   live_size: number;
   rows: RadarRow[];
   live: LiveRow[];
+  insights: Record<string, RowInsight>;
+}
+
+/** The reading layer over one row: its nearest traded comp, its confidence, its signal, its thesis. */
+export interface RowInsight {
+  comp_name: string;
+  comp_multiple: number;
+  comp_value_usd: number;
+  confidence: 'A' | 'B' | 'C';
+  confidence_reason: string;
+  signal: 'Momentum' | 'Cooling' | 'New' | 'Heavyweight' | 'Steady';
+  thesis: string;
+  farm_upfront_usd: number;
+  farm_duration_days: number;
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -681,6 +695,58 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
+/** The reading layer over the board: comps, confidence, signals, theses and farm summaries. */
+function buildInsights(snapshot: Snapshot, board: BoardRow[], fit: FittedModel, model: ModelConstants): Record<string, RowInsight> {
+  const peers = tradedPeers(snapshot, model);
+  const catRank = new Map<string, number>();
+  const out: Record<string, RowInsight> = {};
+  for (const r of board) {
+    const cat = r.category ?? 'Other';
+    const rankInCat = (catRank.get(cat) ?? 0) + 1;
+    catRank.set(cat, rankInCat);
+    const bandOfRow = fit.bandOf.find((b) => r.tvl_usd >= b.min_tvl && (b.max_tvl === null || r.tvl_usd < b.max_tvl)) ?? fit.bandOf[fit.bandOf.length - 1]!;
+    const inBand = (p: SnapshotProtocol): boolean => p.tvl_usd >= bandOfRow.min_tvl && (bandOfRow.max_tvl === null || p.tvl_usd < bandOfRow.max_tvl);
+    const sameCat = peers.filter((p) => (p.category ?? 'Other') === cat);
+    const pool = sameCat.filter(inBand).length > 0 ? sameCat.filter(inBand) : peers.filter(inBand).length > 0 ? peers.filter(inBand) : sameCat.length > 0 ? sameCat : peers;
+    // The comp is representative, not just near: of the five pool peers closest in TVL, the one
+    // whose multiple sits closest to the band's own centre, so one wild peer cannot star the row.
+    const near5 = [...pool]
+      .sort((a, b) => Math.abs(Math.log(a.tvl_usd / Math.max(1, r.tvl_usd))) - Math.abs(Math.log(b.tvl_usd / Math.max(1, r.tvl_usd))) || (a.slug < b.slug ? -1 : 1))
+      .slice(0, 5);
+    let comp = near5[0]!;
+    let best = Infinity;
+    for (const p of near5) {
+      const d = Math.abs(Math.log(p.mcap_usd! / p.tvl_usd) - Math.log(bandOfRow.geo_mean_multiple));
+      if (d < best || (d === best && p.slug < comp.slug)) { best = d; comp = p; }
+    }
+    const compMultiple = comp.mcap_usd! / comp.tvl_usd;
+    const compValue = Math.max(1, Math.round(r.tvl_usd * compMultiple));
+    const band = bandOfRow;
+    const scatter = band.p25_multiple > 0 ? band.p75_multiple / band.p25_multiple : 99;
+    const confidence: RowInsight['confidence'] = band.peers >= 15 && scatter <= 6 ? 'A' : band.peers >= 8 && scatter <= 12 ? 'B' : 'C';
+    const confidenceReason = band.peers + ' traded peers in its TVL band, middle half spanning ' + (Math.round(scatter * 10) / 10) + 'x';
+    const g = r.change_7d;
+    const signal: RowInsight['signal'] = g !== null && g >= 10 ? 'Momentum' : g !== null && g <= -15 ? 'Cooling' : r.age_days !== null && r.age_days <= 180 ? 'New' : r.watchlist && r.tvl_usd >= 1_000_000_000 ? 'Heavyweight' : 'Steady';
+    const ratio = compValue > 0 ? r.implied_value_usd / compValue : 1;
+    const trend = g === null ? 'no 7-day move on record' : g >= 3 ? 'TVL up ' + g.toFixed(1) + '% in 7 days' : g <= -3 ? 'TVL down ' + Math.abs(g).toFixed(1) + '% in 7 days' : 'TVL roughly flat over 7 days';
+    const thesis =
+      '#' + rankInCat + ' in ' + cat + ' by implied value. ' +
+      'The band model prices it at ' + (Math.round(ratio * 100) / 100) + 'x the value its nearest traded comp (' + comp.name + ', at ' + (Math.round(compMultiple * 100) / 100) + 'x TVL) would imply on its own; ' + trend + '.';
+    out[r.slug] = {
+      comp_name: comp.name,
+      comp_multiple: round4(compMultiple),
+      comp_value_usd: compValue,
+      confidence,
+      confidence_reason: confidenceReason,
+      signal,
+      thesis,
+      farm_upfront_usd: capitalFor({ tvl_usd: r.tvl_usd } as SnapshotProtocol) + gasFor(chainOf({ chains: r.chains } as SnapshotProtocol)) * 2,
+      farm_duration_days: 30,
+    };
+  }
+  return out;
+}
+
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot, model);
@@ -717,6 +783,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       farm_steps: r.farm_steps,
     })),
     live,
+    insights: buildInsights(snapshot, board, fit, model),
   };
   return { board, radar };
 }
