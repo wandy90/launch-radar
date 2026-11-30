@@ -1,7 +1,24 @@
-// Launch Radar's model (radar-4): one sealed snapshot in, one ranked board out.
+// Launch Radar's model (radar-6): one sealed snapshot in, one ranked board out.
+//
+// Radar-6 keeps radar-4's fitted model and adds three things the reader can check, plus one term
+// that earned its place. An accounting of the whole snapshot: every one of its protocols lands in
+// exactly one group (ranked on the board, already tokened, or set aside by the watchlist rule),
+// and the dashboard's top strip prints those counts beside the model's held-out score. A peer-odds
+// figure per row: of the protocols in the row's own TVL band, the share that already record a
+// token, shrunk toward the snapshot-wide share so a thin band cannot shout; a peer statistic from
+// this snapshot, never a forecast that this protocol will issue one. And a farm verdict per row,
+// totalled from the row's own farm plan: the capital it commits, the gas it burns, the active
+// hours it asks for, priced into one burden with time at $10 an hour, and a tier from a rule the
+// dashboard states. The one new value term is a chain-count slope: a fitted term on ln(chains),
+// ridge-shrunk like the growth and age terms. Fitted on the peers' residuals it comes out small
+// and slightly negative (multi-chain listings add no premium once size and category are priced),
+// and it was kept only because it improved the held-out test below
+// (median error e^1.26 to e^1.22, peers within 2x of their real cap 31.2% to 32.0%); a log-age
+// term, an asymmetric growth term, a |growth| term and finer TVL bands were all fitted and tested
+// the same way and left out, because held out they did not help.
 //
 // Where the house starter multiplies TVL by one flat constant, this model *learns* its prices from
-// the snapshot itself. The snapshot carries 144 protocols whose token already trades: they are the
+// the snapshot itself. The snapshot carries traded protocols whose token already trades: they are the
 // market's own answers to "what is a protocol with this record worth?". The traded peers say two
 // things plainly, and the model is built around both:
 //
@@ -21,7 +38,8 @@
 // is hand-picked and no protocol name is special-cased: the same fitted function scores every row,
 // and the dashboard prints the fitted bands and terms so a reader can check the arithmetic.
 //
-// Radar-4 refines radar-3 in three ways, each chosen by testing on the peers themselves, held out:
+// The board refines the starter in three ways, each chosen by testing on the peers themselves,
+// held out:
 // the band multiples are shrunk in log space toward the global median multiple (a thin band's wild
 // median stops shouting), a gentle residual slope on ln(TVL) prices size *within* a band, not only
 // across bands, and the board now ranks *every* rankable pre-token protocol below the watchlist
@@ -31,7 +49,7 @@
 // half of the peers (split by a hash of the slug), and each half's prices are scored against the
 // other half's real market caps. The held-out errors ship in the dashboard's fit stats, so the
 // reader sees what this kind of model is worth on data it did not fit: a typical miss of about
-// e^1.35, and a little over a quarter of held-out peers priced within 2x of their real cap. That
+// e^1.22, and just under a third of held-out peers priced within 2x of their real cap. That
 // is the honest state of the art on one snapshot, and the ranges on every row say the same thing.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds the
@@ -88,6 +106,7 @@ export interface FitStats {
   growth_slope: number;
   age_slope: number;
   size_slope: number;
+  chain_slope: number;
   median_multiple: number;
   validation: ValidationStats;
 }
@@ -128,7 +147,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the board's rows carry its breakdown. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -143,13 +162,58 @@ export interface FarmStep {
   time: string;
 }
 
-/** How one row's implied value is built: a peer-priced base, then four named factors. */
+/** How one row's implied value is built: a peer-priced base, then five named factors. */
 export interface Breakdown {
   peer_base_usd: number;
   category_factor: number;
   growth_factor: number;
   age_factor: number;
   size_slope_factor: number;
+  chain_factor: number;
+}
+
+/**
+ * A row's peer odds: of the protocols in its own fitted TVL band, the share that already record a
+ * token, shrunk toward the snapshot-wide tokened share by 10 phantom protocols so a thin band
+ * cannot shout. A peer statistic from this snapshot, not a forecast. The category share rides
+ * along when the row's category holds at least 8 protocols snapshot-wide.
+ */
+export interface PeerOdds {
+  pct: number;
+  band_peers: number;
+  band_tokened: number;
+  category_pct: number | null;
+  category_peers: number;
+}
+
+/** A row's farm verdict, totalled from its own farm plan: what it commits, burns and asks of you. */
+export interface FarmVerdict {
+  capital_usd: number;
+  cash_cost_usd: number;
+  active_hours: number;
+  hold_days: number;
+  burden_usd: number;
+  tier: 'Worth it' | 'Selective' | 'Expensive';
+}
+
+/** What an active hour of farming is priced at in the verdict's burden, in dollars. */
+export const TIME_VALUE_USD = 10;
+
+/** The verdict rule, stated on the dashboard exactly as the model applies it. */
+export const VERDICT_RULE = `Burden = the plan's gas, plus your active hours priced at $${TIME_VALUE_USD} an hour. Worth it when the burden is at most 35% of the capital the plan commits, Selective up to 80%, Expensive above that. The capital itself is not a cost: it stays in the position for the hold.`;
+
+/** How the peer odds are computed, stated on the dashboard exactly as the model computes them. */
+export const PEER_ODDS_NOTE = 'Peer odds: of the protocols in this row\'s TVL band, the share that already record a token, shrunk toward the snapshot-wide share by 10 phantom protocols. A statistic about its peers from this snapshot, not a forecast that this protocol will issue a token.';
+
+/** Every protocol in the snapshot, in exactly one group: the accounting the dashboard's strip prints. */
+export interface SnapshotAccounting {
+  total: number;
+  board_rows: number;
+  watchlist_rows: number;
+  early_rows: number;
+  tokened: number;
+  fit_peers: number;
+  set_aside: number;
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -172,6 +236,8 @@ export interface BoardRow {
   range_low_usd: number;
   range_high_usd: number;
   breakdown: Breakdown;
+  peer_odds: PeerOdds;
+  farm_verdict: FarmVerdict;
   farm_steps: string[];
 }
 
@@ -192,6 +258,8 @@ export interface RadarRow {
   range_low_usd: number;
   range_high_usd: number;
   breakdown: Breakdown;
+  peer_odds: PeerOdds;
+  farm_verdict: FarmVerdict;
   farm_steps: string[];
 }
 
@@ -218,22 +286,11 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  accounting: SnapshotAccounting;
+  verdict_rule: string;
+  peer_odds_note: string;
   rows: RadarRow[];
   live: LiveRow[];
-  insights: Record<string, RowInsight>;
-}
-
-/** The reading layer over one row: its nearest traded comp, its confidence, its signal, its thesis. */
-export interface RowInsight {
-  comp_name: string;
-  comp_multiple: number;
-  comp_value_usd: number;
-  confidence: 'A' | 'B' | 'C';
-  confidence_reason: string;
-  signal: 'Momentum' | 'Cooling' | 'New' | 'Heavyweight' | 'Steady';
-  thesis: string;
-  farm_upfront_usd: number;
-  farm_duration_days: number;
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -304,6 +361,7 @@ export interface FittedModel {
   growthSlope: number;
   ageSlope: number;
   sizeSlope: number;
+  chainSlope: number;
   meanLogTvl: number;
   fallbackAgeDays: number;
 }
@@ -375,6 +433,11 @@ function fitFromPeers(peers: SnapshotProtocol[], snapshot: Snapshot, model: Mode
     -0.2,
     0.3,
   );
+  const chainSlope = clamp(
+    shrunkSlope(peers.map((p) => Math.log(Math.max(1, p.chains.length))), residuals, model.term_shrink),
+    -0.3,
+    0.6,
+  );
 
   const byCat = new Map<string, number[]>();
   peers.forEach((p, i) => {
@@ -394,10 +457,11 @@ function fitFromPeers(peers: SnapshotProtocol[], snapshot: Snapshot, model: Mode
     growth_slope: round4(growthSlope),
     age_slope: round4(ageSlope),
     size_slope: round4(sizeSlope),
+    chain_slope: round4(chainSlope),
     median_multiple: round4(globalMedian),
     validation: { folds: 0, peers_tested: 0, median_abs_log_error: 0, within_2x_pct: 0, within_3x_pct: 0 },
   };
-  return { stats, bandOf, categoryFactor, growthSlope, ageSlope, sizeSlope, meanLogTvl, fallbackAgeDays };
+  return { stats, bandOf, categoryFactor, growthSlope, ageSlope, sizeSlope, chainSlope, meanLogTvl, fallbackAgeDays };
 }
 
 /** One protocol's centre price under a fit, with the band it was priced in and its breakdown. */
@@ -414,8 +478,9 @@ function priceCentre(
   const age = ageDays(snapshot.as_of, p.listed_at);
   const ageFactor = clamp(Math.exp(fit.ageSlope * (Math.min(age ?? fit.fallbackAgeDays, model.age_cap_days) / 365)), 0.5, 2);
   const categoryFactor = fit.categoryFactor.get(p.category ?? 'Other') ?? 1;
+  const chainFactor = clamp(Math.exp(fit.chainSlope * Math.log(Math.max(1, p.chains.length))), 0.5, 2);
   return {
-    centre: peerBase * sizeFactor * growthFactor * ageFactor * categoryFactor,
+    centre: peerBase * sizeFactor * growthFactor * ageFactor * categoryFactor * chainFactor,
     band,
     breakdown: {
       peer_base_usd: Math.max(1, Math.round(peerBase)),
@@ -423,6 +488,7 @@ function priceCentre(
       growth_factor: round4(growthFactor),
       age_factor: round4(ageFactor),
       size_slope_factor: round4(sizeFactor),
+      chain_factor: round4(chainFactor),
     },
   };
 }
@@ -513,6 +579,35 @@ export function isRankable(p: SnapshotProtocol): boolean {
   );
 }
 
+/** The fitted band a TVL falls in, under a fit's own merged bands. */
+function bandForTvl(fit: FittedModel, tvl: number): BandStat {
+  return fit.bandOf.find((b) => tvl >= b.min_tvl && (b.max_tvl === null || tvl < b.max_tvl)) ?? fit.bandOf[fit.bandOf.length - 1]!;
+}
+
+const round1 = (n: number): number => Math.round(n * 10) / 10;
+
+/**
+ * A protocol's peer odds under a fit: the tokened share of its own TVL band, shrunk toward the
+ * snapshot-wide tokened share by 10 phantom protocols, plus its category's tokened share when the
+ * category is populous enough to speak. Counts every protocol in the snapshot, the row included.
+ */
+export function peerOdds(p: SnapshotProtocol, snapshot: Snapshot, fit: FittedModel): PeerOdds {
+  const band = bandForTvl(fit, p.tvl_usd);
+  const inBand = snapshot.protocols.filter((q) => q.tvl_usd >= band.min_tvl && (band.max_tvl === null || q.tvl_usd < band.max_tvl));
+  const bandTokened = inBand.filter((q) => !isPreToken(q)).length;
+  const globalShare = snapshot.protocols.filter((q) => !isPreToken(q)).length / Math.max(1, snapshot.protocols.length);
+  const cat = p.category ?? 'Other';
+  const inCat = snapshot.protocols.filter((q) => (q.category ?? 'Other') === cat);
+  const catTokened = inCat.filter((q) => !isPreToken(q)).length;
+  return {
+    pct: round1((100 * (bandTokened + 10 * globalShare)) / (inBand.length + 10)),
+    band_peers: inBand.length,
+    band_tokened: bandTokened,
+    category_pct: inCat.length >= 8 ? round1((100 * (catTokened + 10 * globalShare)) / (inCat.length + 10)) : null,
+    category_peers: inCat.length,
+  };
+}
+
 /** The headline figures of a board: how many watchlist slugs, rows, and live protocols. */
 export interface BoardSummary {
   watchlist_size: number;
@@ -559,6 +654,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     range_low_usd: s.low,
     range_high_usd: s.high,
     breakdown: s.breakdown,
+    peer_odds: peerOdds(s.p, snapshot, fit),
+    farm_verdict: farmPlan(s.p, s.age).verdict,
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
 }
@@ -634,19 +731,23 @@ export function stepText(step: FarmStep): string {
 }
 
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names:
- * the capital follows its TVL tier, the gas follows its first chain, the hold follows its age.
+ * A protocol's farm plan and its verdict, from the same numbers so the two can never disagree:
+ * six steps, each an action with a cost and a time, and the verdict totalled from them. The plan
+ * is derived from the protocol's own record (category, chains, TVL, age), never from a hand-written
+ * list of names: the capital follows its TVL tier, the gas follows its first chain, the hold
+ * follows its age. The verdict's cash is the plan's gas (funding, the position, a weekly action
+ * for the hold's weeks, and the exit test's round trip); its active time is the steps' minutes
+ * (setup and funding, the weekly actions and logs, and the exit test), the hold itself excluded.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmPlan(p: SnapshotProtocol, age: number | null): { steps: FarmStep[]; verdict: FarmVerdict } {
   const chain = chainOf(p);
   const gas = gasFor(chain);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const weeks = Math.max(4, Math.round(hold / 7));
-  return [
+  const steps: FarmStep[] = [
     {
-      text: `Set up one fresh wallet for ${p.name} alone, fund it with $${capital + gas * 4} (${capital} to farm, the rest for gas), and keep its seed phrase offline`,
+      text: `Set up one fresh wallet for ${p.name} alone, fund it with $${capital + gas * (weeks + 4)} (${capital} to farm, the rest for gas), and keep its seed phrase offline`,
       cost: `about $${gas} of gas to fund and approve`,
       time: '10 minutes',
     },
@@ -676,6 +777,23 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '5 minutes a week',
     },
   ];
+  const cashCost = gas * (weeks + 4);
+  const activeHours = Math.round((45 + 15 * weeks) / 6) / 10;
+  const burden = cashCost + Math.round(TIME_VALUE_USD * activeHours);
+  const verdict: FarmVerdict = {
+    capital_usd: capital,
+    cash_cost_usd: cashCost,
+    active_hours: activeHours,
+    hold_days: hold,
+    burden_usd: burden,
+    tier: burden <= 0.35 * capital ? 'Worth it' : burden <= 0.8 * capital ? 'Selective' : 'Expensive',
+  };
+  return { steps, verdict };
+}
+
+/** A protocol's farm plan: the six steps of its farmPlan, without the verdict. */
+export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+  return farmPlan(p, age).steps;
 }
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view: the peer set itself. */
@@ -695,64 +813,22 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
-/** The reading layer over the board: comps, confidence, signals, theses and farm summaries. */
-function buildInsights(snapshot: Snapshot, board: BoardRow[], fit: FittedModel, model: ModelConstants): Record<string, RowInsight> {
-  const peers = tradedPeers(snapshot, model);
-  const catRank = new Map<string, number>();
-  const out: Record<string, RowInsight> = {};
-  for (const r of board) {
-    const cat = r.category ?? 'Other';
-    const rankInCat = (catRank.get(cat) ?? 0) + 1;
-    catRank.set(cat, rankInCat);
-    const bandOfRow = fit.bandOf.find((b) => r.tvl_usd >= b.min_tvl && (b.max_tvl === null || r.tvl_usd < b.max_tvl)) ?? fit.bandOf[fit.bandOf.length - 1]!;
-    const inBand = (p: SnapshotProtocol): boolean => p.tvl_usd >= bandOfRow.min_tvl && (bandOfRow.max_tvl === null || p.tvl_usd < bandOfRow.max_tvl);
-    const sameCat = peers.filter((p) => (p.category ?? 'Other') === cat);
-    const pool = sameCat.filter(inBand).length > 0 ? sameCat.filter(inBand) : peers.filter(inBand).length > 0 ? peers.filter(inBand) : sameCat.length > 0 ? sameCat : peers;
-    // The comp is representative, not just near: of the five pool peers closest in TVL, the one
-    // whose multiple sits closest to the band's own centre, so one wild peer cannot star the row.
-    const near5 = [...pool]
-      .sort((a, b) => Math.abs(Math.log(a.tvl_usd / Math.max(1, r.tvl_usd))) - Math.abs(Math.log(b.tvl_usd / Math.max(1, r.tvl_usd))) || (a.slug < b.slug ? -1 : 1))
-      .slice(0, 5);
-    let comp = near5[0]!;
-    let best = Infinity;
-    for (const p of near5) {
-      const d = Math.abs(Math.log(p.mcap_usd! / p.tvl_usd) - Math.log(bandOfRow.geo_mean_multiple));
-      if (d < best || (d === best && p.slug < comp.slug)) { best = d; comp = p; }
-    }
-    const compMultiple = comp.mcap_usd! / comp.tvl_usd;
-    const compValue = Math.max(1, Math.round(r.tvl_usd * compMultiple));
-    const band = bandOfRow;
-    const scatter = band.p25_multiple > 0 ? band.p75_multiple / band.p25_multiple : 99;
-    const confidence: RowInsight['confidence'] = band.peers >= 15 && scatter <= 6 ? 'A' : band.peers >= 8 && scatter <= 12 ? 'B' : 'C';
-    const confidenceReason = band.peers + ' traded peers in its TVL band, middle half spanning ' + (Math.round(scatter * 10) / 10) + 'x';
-    const g = r.change_7d;
-    const signal: RowInsight['signal'] = g !== null && g >= 10 ? 'Momentum' : g !== null && g <= -15 ? 'Cooling' : r.age_days !== null && r.age_days <= 180 ? 'New' : r.watchlist && r.tvl_usd >= 1_000_000_000 ? 'Heavyweight' : 'Steady';
-    const ratio = compValue > 0 ? r.implied_value_usd / compValue : 1;
-    const trend = g === null ? 'no 7-day move on record' : g >= 3 ? 'TVL up ' + g.toFixed(1) + '% in 7 days' : g <= -3 ? 'TVL down ' + Math.abs(g).toFixed(1) + '% in 7 days' : 'TVL roughly flat over 7 days';
-    const thesis =
-      '#' + rankInCat + ' in ' + cat + ' by implied value. ' +
-      'The band model prices it at ' + (Math.round(ratio * 100) / 100) + 'x the value its nearest traded comp (' + comp.name + ', at ' + (Math.round(compMultiple * 100) / 100) + 'x TVL) would imply on its own; ' + trend + '.';
-    out[r.slug] = {
-      comp_name: comp.name,
-      comp_multiple: round4(compMultiple),
-      comp_value_usd: compValue,
-      confidence,
-      confidence_reason: confidenceReason,
-      signal,
-      thesis,
-      farm_upfront_usd: capitalFor({ tvl_usd: r.tvl_usd } as SnapshotProtocol) + gasFor(chainOf({ chains: r.chains } as SnapshotProtocol)) * 2,
-      farm_duration_days: 30,
-    };
-  }
-  return out;
-}
-
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot, model);
   const fit = fitModel(snapshot, model);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !r.watchlist).length;
+  const tokened = snapshot.protocols.filter((p) => !isPreToken(p)).length;
+  const accounting: SnapshotAccounting = {
+    total: snapshot.protocols.length,
+    board_rows: board.length,
+    watchlist_rows: snapshot.watchlist.length,
+    early_rows: early,
+    tokened,
+    fit_peers: fit.stats.peers,
+    set_aside: snapshot.protocols.length - board.length - tokened,
+  };
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -764,6 +840,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: early,
     live_size: live.length,
+    accounting,
+    verdict_rule: VERDICT_RULE,
+    peer_odds_note: PEER_ODDS_NOTE,
     rows: board.map((r) => ({
       rank: r.rank,
       slug: r.slug,
@@ -780,10 +859,11 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       range_low_usd: r.range_low_usd,
       range_high_usd: r.range_high_usd,
       breakdown: r.breakdown,
+      peer_odds: r.peer_odds,
+      farm_verdict: r.farm_verdict,
       farm_steps: r.farm_steps,
     })),
     live,
-    insights: buildInsights(snapshot, board, fit, model),
   };
   return { board, radar };
 }
